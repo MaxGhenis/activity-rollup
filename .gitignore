@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+data/
+reports/
+config.local.yaml
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

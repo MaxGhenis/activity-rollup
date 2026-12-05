@@ -1,0 +1,95 @@
+# Example portable configuration for activity-rollup.
+# Copy to config.local.yaml and customize for your own accounts.
+# Anyone on the PolicyEngine or Axiom team can run this locally and export
+# a sanitized weekly summary to share with colleagues.
+
+user:
+  name: "Your Name"
+  handle: "yourhandle"
+  timezone: "America/New_York"
+
+db_path: "data/activity.db"
+# Optional team roster YAML for matching colleagues across orgs
+roster_path: ""
+agent_secret_bin: "~/bin/agent-secret"
+
+orgs:
+  - id: policyengine
+    label: "PolicyEngine"
+    github_orgs: ["PolicyEngine"]
+    repo_patterns: ["policyengine", "microdf", "microcalibrate", "pe-"]
+    domains: ["policyengine.org"]
+    keywords: ["policyengine", "pe-us", "pe-uk", "microdf", "microcalibrate", "taxsim", "psl"]
+
+  - id: axiom
+    label: "Axiom"
+    github_orgs: ["TheAxiomFoundation", "CosilicoAI"]
+    repo_patterns: ["axiom", "rulespec", "microcosm", "chronicle", "corollary", "thesis"]
+    domains: ["axiom.org", "axiom-foundation.org", "rules.foundation", "thesisinstitute.org"]
+    keywords: ["axiom", "rulespec", "microcosm", "chronicle", "corollary", "ballmer", "pbif"]
+
+sources:
+  github:
+    enabled: true
+    username: "YourGitHubLogin"
+    orgs: ["PolicyEngine", "TheAxiomFoundation"]
+    include_personal: true
+
+  google_accounts:
+    - email: "you@policyengine.org"
+      default_org: "policyengine"
+      scope: "work"
+      gmail: true
+      calendar: true
+    # Optional personal accounts (kept private_local by default; work emails inside
+    # them are still tagged axiom/policyengine in your private view)
+    # - email: "you@gmail.com"
+    #   default_org: "personal"
+    #   scope: "personal"
+    #   gmail: true
+    #   calendar: false
+
+  slack_workspaces:
+    - name: "PolicyEngine"
+      org: "policyengine"
+      secret_name: "SLACK_USER_TOKEN"
+      env_var: "SLACK_USER_TOKEN"
+    - name: "Axiom Foundation"
+      org: "axiom"
+      secret_name: "SLACK_USER_TOKEN_AXIOM"
+      env_var: "SLACK_USER_TOKEN_AXIOM"
+
+  granola:
+    enabled: false
+    bin: "~/bin/granola-cc"
+
+  signal:
+    enabled: false
+    work_groups: []
+
+  logpile:
+    enabled: false
+    db_path: "~/logpile/logpile.db"
+
+  antigravity:
+    enabled: false
+    conversations_dir: "~/.gemini/antigravity/conversations"
+    brain_dir: "~/.gemini/antigravity/brain"
+
+  agent_mail:
+    enabled: false
+    repo_path: "~/.local/share/mcp-agent-mail/git_mailbox_repo"
+
+  cos:
+    enabled: false
+    decisions_path: "~/chief-of-staff/state/decisions/decisions.jsonl"
+    loops_path: "~/chief-of-staff/loops.md"
+
+redaction:
+  # Optional regexes or path to a newline-delimited client-bar/denylist file
+  denylist_patterns: []
+  denylist_file: ""
+  team_share_orgs: ["axiom", "policyengine", "both"]
+  allow_personal_accounts_in_team_share: false
+  allow_signal_in_team_share: false
+  allow_agent_prompts_in_team_share: false

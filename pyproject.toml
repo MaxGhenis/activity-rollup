@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "activity-rollup"
+version = "0.1.0"
+description = "Local-first personal and team-shareable activity rollup across GitHub, local AI agents, email, calendar, Granola, Slack, Signal, and Chief-of-Staff decisions."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+activity-rollup = "activity_rollup.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/activity_rollup"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
