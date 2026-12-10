@@ -32,12 +32,12 @@ def _sample_config(tmp_path: Path) -> RollupConfig:
     roster.write_text(
         """
 pe:
-  - name: Ziming Hua
-    email: [ziming@policyengine.org]
-    github: [hua7450]
+  - name: Pat Example
+    email: [pat@policyengine.org]
+    github: [example-dev]
 axiom:
-  - name: Ariel Kennan
-    email: [ariel@axiom.org]
+  - name: Robin Sample
+    email: [robin@axiom.org]
     github: []
 """,
         encoding="utf-8",
@@ -91,7 +91,7 @@ def test_personal_account_work_tagged_but_never_leaks_to_team_share(tmp_path: Pa
         source="gmail",
         native_id="personal-1",
         ts="2026-12-03T15:00:00Z",
-        title="RuleSpec architecture follow-up with Ariel Kennan",
+        title="RuleSpec architecture follow-up with Robin Sample",
         action="email_sent",
         org=ORG_PERSONAL,
         account="max@maxghenis.com",
@@ -165,7 +165,7 @@ def test_fail_closed_redaction_blocks_secrets_denylist_signal_and_dms(tmp_path: 
             source="signal",
             native_id="sig1",
             ts="2026-12-03T18:00:00Z",
-            title="Sent 2 msgs — Ziming Hua",
+            title="Sent 2 msgs — Pat Example",
             action="signal_sent",
             account="signal",
             account_scope="personal",
@@ -176,12 +176,12 @@ def test_fail_closed_redaction_blocks_secrets_denylist_signal_and_dms(tmp_path: 
             source="slack",
             native_id="sl_dm",
             ts="2026-12-03T18:10:00Z",
-            title="Sent 3 messages in DM (ariel)",
+            title="Sent 3 messages in DM (robin)",
             action="slack_sent",
             org=ORG_AXIOM,
             account="Axiom Foundation",
             account_scope="work",
-            metadata={"is_dm": True, "channel": "ariel"},
+            metadata={"is_dm": True, "channel": "robin"},
         ),
         # Slack public work channel -> org_internal (allowed in team share)
         ActivityEvent(
@@ -242,7 +242,7 @@ def test_fail_closed_redaction_blocks_secrets_denylist_signal_and_dms(tmp_path: 
         assert "SecretClientCorp" not in rendered
         assert "Ballmer" not in rendered
         assert "Sensitive prompt text" not in rendered
-        assert "DM (ariel)" not in rendered
+        assert "DM (robin)" not in rendered
 
 
 def test_calendar_and_granola_merge_prevents_double_counting() -> None:
@@ -286,7 +286,7 @@ Displaying 2 of 2 matching meetings.
 UK weekly
 ID: 1c7914e6-2e1 | Date: 2026-11-30 10:31 | Duration: 28m 8s | Participants: 3
 
-Org Ops: Ariel + Max
+Org Ops: Robin + Max
 ID: 45f90c6c-e4d | Date: 2026-11-30 15:44 | Duration: 1h 38m | Participants: 2
 """
     evs = parse_granola_simple_output(sample, "America/New_York", "MaxGhenis")
@@ -468,7 +468,7 @@ def test_merge_bundles_refuses_private_and_merges_team(tmp_path: Path) -> None:
         )
         return p
 
-    bundles = load_team_bundles([_mk("Max", 10, "Scottish Budget"), _mk("Pavel", 5, "Axiom API")])
+    bundles = load_team_bundles([_mk("Max", 10, "Scottish Budget"), _mk("Lee", 5, "Axiom API")])
     merged = merge_bundles(bundles)
     assert merged["scoreboard"]["prs_merged"] == 15
     assert merged["scoreboard"]["meeting_hours"] == 5.0

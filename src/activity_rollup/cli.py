@@ -22,6 +22,7 @@ from .merge import (
 )
 from .render_html import render_html
 from .render_md import render_json_bundle, render_markdown
+from .self_review import add_self_review_parser, cli_self_review
 from .summarize import build_digest_for_llm, generate_ai_summary, load_known_projects
 from .teamverse import (
     DEFAULT_BACKEND_URL,
@@ -284,7 +285,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Actually POST signals to Teamverse (without --yes, runs as a safe dry-run)",
     )
 
+    add_self_review_parser(sub)
+
     args = parser.parse_args(argv)
+
+    if args.command == "self-review":
+        # GitHub-only and config-free: never reads config.local.yaml.
+        return cli_self_review(args)
 
     if args.command == "merge":
         bundles = load_team_bundles(

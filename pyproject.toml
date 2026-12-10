@@ -4,12 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "activity-rollup"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first personal and team-shareable activity rollup across GitHub, local AI agents, email, calendar, Granola, Slack, Signal, and Chief-of-Staff decisions."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6.0.1",
+    # zoneinfo needs IANA zone data, which Windows doesn't ship.
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
