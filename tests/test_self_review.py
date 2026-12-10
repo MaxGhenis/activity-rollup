@@ -384,6 +384,21 @@ def test_failed_later_page_keeps_earlier_pages() -> None:
     ]
 
 
+def test_network_failure_retries_then_stops_searching() -> None:
+    fake = FakeGitHub(make_prs(date(2026, 1, 9), 2) + make_prs(date(2026, 2, 9), 2, start_num=20))
+    fake.fail = lambda params, n: (
+        GhResponse(1, None, {}, "", "error connecting to api.github.com")
+        if "merged:2026-02" in params["q"]
+        else None
+    )
+    clock = FakeClock()
+    result, _ = collect(fake, date(2026, 1, 1), date(2026, 3, 31), clock)
+    assert len(result.merged) == 2
+    assert result.missing[0].startswith("merged PRs 2026-02-01 to 2026-02-28: error connecting")
+    assert "merged PRs 2026-03-01 to 2026-03-31 (not searched)" in result.missing
+    assert [s for s in clock.sleeps if s >= 10] == [10.0, 20.0, 40.0, 80.0, 120.0]
+
+
 def test_auth_failure_is_not_retried() -> None:
     fake = FakeGitHub([])
     fake.fail = lambda params, n: GhResponse(1, 401, {}, '{"message": "Bad credentials"}', "")
