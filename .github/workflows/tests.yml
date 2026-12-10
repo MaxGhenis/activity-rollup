@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Test
         run: uv run pytest
       - name: Command starts without a config file

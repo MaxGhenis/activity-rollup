@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -44,6 +45,8 @@ BASE_BACKOFF_S = 10.0
 MAX_BACKOFF_S = 120.0
 MAX_SERVER_WAIT_S = 300.0
 OPEN_REPO_LIMIT = 20  # HTML: repos with more merged PRs than this start collapsed
+EARLIEST_DATE = date(2008, 1, 1)  # GitHub opened in 2008; earlier ranges only waste searches
+_LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")  # used with fullmatch
 
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1
@@ -147,18 +150,26 @@ def run_gh(args: list[str], *, timeout: float = 120.0) -> GhResponse:
 
 
 def _message(resp: GhResponse) -> str:
+    """GitHub's error message plus any reasons it lists in ``errors[].message``."""
     try:
         data = json.loads(resp.body)
-        if isinstance(data, dict) and data.get("message"):
-            return str(data["message"])
     except (json.JSONDecodeError, TypeError):
-        pass
+        data = None
+    if isinstance(data, dict) and data.get("message"):
+        msg = str(data["message"])
+        errors = data.get("errors")
+        reasons = [
+            str(e["message"])
+            for e in (errors if isinstance(errors, list) else [])
+            if isinstance(e, dict) and e.get("message")
+        ]
+        return f"{msg}: {'; '.join(reasons)}" if reasons else msg
     err = resp.stderr.strip().splitlines()
     return err[-1] if err else f"gh exited {resp.returncode}"
 
 
 def _describe(resp: GhResponse) -> str:
-    msg = _message(resp)[:200]
+    msg = _message(resp)[:400]
     return f"HTTP {resp.status}: {msg}" if resp.status else msg
 
 
@@ -216,6 +227,7 @@ class SearchClient:
         self.max_attempts = max_attempts
         self.log = log or (lambda _msg: None)
         self.calls = 0
+        self.sso_partial = False  # GitHub hid results from SAML SSO organisations
         self._last_start: float | None = None
 
     def _pace(self) -> None:
@@ -275,6 +287,8 @@ class SearchClient:
                 except json.JSONDecodeError:
                     data = None
                 if isinstance(data, dict) and "total_count" in data:
+                    if "partial-results" in resp.headers.get("x-github-sso", "").lower():
+                        self.sso_partial = True
                     return data
                 unreadable += 1
                 if unreadable >= 2:
@@ -360,10 +374,16 @@ def _local_midnight(d: date, tz: tzinfo | None) -> datetime:
     return datetime(d.year, d.month, d.day, tzinfo=tz)
 
 
-def window_bounds(window: Window, tz: tzinfo | None) -> str:
-    """GitHub search range from local midnight on start to 23:59:59 on end."""
+def window_datetimes(window: Window, tz: tzinfo | None) -> tuple[datetime, datetime]:
+    """Local midnight on the first day and 23:59:59 on the last day, both zone-aware."""
     lo = _local_midnight(window.start, tz)
     hi = _local_midnight(window.end + timedelta(days=1), tz) - timedelta(seconds=1)
+    return lo, hi
+
+
+def window_bounds(window: Window, tz: tzinfo | None) -> str:
+    """GitHub search range from local midnight on start to 23:59:59 on end."""
+    lo, hi = window_datetimes(window, tz)
     return f"{lo.isoformat(timespec='seconds')}..{hi.isoformat(timespec='seconds')}"
 
 
@@ -406,10 +426,18 @@ class SelfReviewResult:
     notes: list[str] = field(default_factory=list)
     search_calls: int = 0
     generated_at: datetime | None = None
+    # The exact local-time bounds searched (the zone's offset can differ at each end).
+    range_start: datetime | None = None
+    range_end: datetime | None = None
+    interrupted: bool = False
 
     @property
     def incomplete(self) -> bool:
         return bool(self.missing)
+
+    @property
+    def merged_incomplete(self) -> bool:
+        return any(m.startswith("merged PRs ") for m in self.missing)
 
     @property
     def repo_count(self) -> int:
@@ -466,6 +494,12 @@ class _Collector:
         self.result = result
         self.by_url: dict[str, MergedPR] = {}
         self.halted = False
+        self.halt_suffix = "(not searched)"
+
+    def _interrupt(self) -> None:
+        self.halted = True
+        self.halt_suffix = "(not searched: interrupted)"
+        self.result.interrupted = True
 
     def _search(self, q: str, *, page: int, per_page: int, what: str) -> dict:
         data = self.client.search(q, page=page, per_page=per_page)
@@ -513,9 +547,11 @@ class _Collector:
         items = first.get("items") or []
         fetched = len(items)
         self._add(items)
-        pages = min(MAX_PAGES, math.ceil(min(total, SEARCH_CAP) / PER_PAGE))
+        expected = min(total, SEARCH_CAP)
+        pages = min(MAX_PAGES, math.ceil(expected / PER_PAGE))
         page = 1
-        while page < pages and len(items) >= PER_PAGE:
+        # Keep paging after a short page: one short page doesn't mean the later ones are empty.
+        while page < pages and items:
             page += 1
             try:
                 data = self._search(q, page=page, per_page=PER_PAGE, what=f"{what} (page {page})")
@@ -524,6 +560,12 @@ class _Collector:
             items = data.get("items") or []
             fetched += len(items)
             self._add(items)
+        if fetched < expected:
+            self.result.notes.append(
+                f"{window.label()}: GitHub reported {total:,} merged PRs but returned "
+                f"{fetched:,}, so this report may be missing {expected - fetched:,} of them. "
+                "Run the same command again later to check."
+            )
         self.log(f"{window.label()}: {total:,} merged PRs ({len(self.by_url):,} so far)")
         return []
 
@@ -532,10 +574,14 @@ class _Collector:
         while pending:
             window = pending.pop(0)
             if self.halted:
-                self.result.missing.append(f"merged PRs {window.label()} (not searched)")
+                self.result.missing.append(f"merged PRs {window.label()} {self.halt_suffix}")
                 continue
             try:
                 sub = self.merged_window(window)
+            except KeyboardInterrupt:
+                self.result.missing.append(f"merged PRs {window.label()}: interrupted")
+                self._interrupt()
+                continue
             except (RetriesExhaustedError, AuthError) as exc:
                 self.result.missing.append(f"merged PRs {window.label()}: {exc}")
                 self.halted = True
@@ -547,10 +593,14 @@ class _Collector:
 
     def run_count(self, label: str, q: str) -> int | None:
         if self.halted:
-            self.result.missing.append(f"count of {label} (not searched)")
+            self.result.missing.append(f"count of {label} {self.halt_suffix}")
             return None
         try:
             data = self._search(q, page=1, per_page=1, what=f"the count of {label}")
+        except KeyboardInterrupt:
+            self.result.missing.append(f"count of {label}: interrupted")
+            self._interrupt()
+            return None
         except (RetriesExhaustedError, AuthError) as exc:
             self.result.missing.append(f"count of {label}: {exc}")
             self.halted = True
@@ -582,11 +632,19 @@ def collect_self_review(
         end=end,
         range_label=range_label or f"{start.isoformat()} to {end.isoformat()}",
     )
+    whole = Window(start, end)
+    result.range_start, result.range_end = window_datetimes(whole, tz)
     col = _Collector(login, client, tz, log, result)
     col.run_merged(month_windows(start, end))
-    whole = Window(start, end)
     result.reviewed_count = col.run_count("PRs you reviewed", reviewed_query(login, whole, tz))
     result.issues_count = col.run_count("issues you opened", issues_query(login, whole, tz))
+    if client.sso_partial:
+        result.notes.append(
+            "GitHub left out results from one or more organisations that use SAML single "
+            "sign-on, because your gh login isn't authorised for them. Sign in to those "
+            "organisations' single sign-on in your browser, run `gh auth login` again, then run "
+            "this command again."
+        )
     result.merged = list(col.by_url.values())
     result.search_calls = client.calls
     result.generated_at = now or datetime.now(UTC)
@@ -625,7 +683,7 @@ def _fmt_count(value: int | None, partial: bool) -> str:
 
 
 def _totals_rows(result: SelfReviewResult) -> list[tuple[str, str]]:
-    partial = result.incomplete
+    partial = result.merged_incomplete  # a failed count search doesn't make these partial
     return [
         ("Merged pull requests you authored", _fmt_count(len(result.merged), partial)),
         ("Repositories with merged pull requests", _fmt_count(result.repo_count, partial)),
@@ -639,6 +697,22 @@ def _totals_rows(result: SelfReviewResult) -> list[tuple[str, str]]:
 
 def _title_text(result: SelfReviewResult) -> str:
     return f"GitHub work for @{result.login}, {result.range_label}"
+
+
+def _utc_offset(dt: datetime) -> str:
+    raw = dt.strftime("%z")  # "-0500"
+    return f"UTC{raw[:3]}:{raw[3:5]}" if len(raw) >= 5 else "UTC"
+
+
+def _range_line(result: SelfReviewResult) -> str:
+    """The exact bounds searched, so a reader can compare counts with other searches."""
+    if result.range_start is None or result.range_end is None:
+        return ""
+    lo, hi = result.range_start, result.range_end
+    return (
+        f"Searched from {lo:%Y-%m-%d %H:%M} ({_utc_offset(lo)}) to {hi:%Y-%m-%d %H:%M:%S} "
+        f"({_utc_offset(hi)}), midnight to midnight in this computer's time zone."
+    )
 
 
 def _generated_line(result: SelfReviewResult, tz: tzinfo | None) -> str:
@@ -674,7 +748,10 @@ def render_self_review_markdown(result: SelfReviewResult, tz: tzinfo | None = No
             ),
             "",
         ]
-    lines += [_generated_line(result, tz), "", "## Totals", "", "| | Count |", "|---|---:|"]
+    lines += [_generated_line(result, tz), ""]
+    if _range_line(result):
+        lines += [_range_line(result), ""]
+    lines += ["## Totals", "", "| | Count |", "|---|---:|"]
     lines += [f"| {label} | {value} |" for label, value in _totals_rows(result)]
     lines += ["", f"**Next step:** {GUIDANCE}", ""]
     if result.notes:
@@ -755,6 +832,21 @@ def _anchor(repo: str) -> str:
     return "repo-" + re.sub(r"[^A-Za-z0-9_-]+", "-", repo).strip("-").lower()
 
 
+def _anchors(repos: list[str]) -> dict[str, str]:
+    """A unique HTML id per repo ("a/b-c" and "a-b/c" would otherwise share one)."""
+    out: dict[str, str] = {}
+    used: set[str] = set()
+    for repo in repos:
+        base = cand = _anchor(repo)
+        n = 2
+        while cand in used:
+            cand = f"{base}-{n}"
+            n += 1
+        used.add(cand)
+        out[repo] = cand
+    return out
+
+
 def render_self_review_html(result: SelfReviewResult, tz: tzinfo | None = None) -> str:
     esc = html.escape
     parts: list[str] = [
@@ -771,6 +863,8 @@ def render_self_review_html(result: SelfReviewResult, tz: tzinfo | None = None) 
         f"<h1>{esc(_title_text(result))}</h1>",
         f'<p class="meta">{esc(_generated_line(result, tz).replace("`", ""))}</p>',
     ]
+    if _range_line(result):
+        parts.append(f'<p class="meta">{esc(_range_line(result))}</p>')
     if result.incomplete:
         parts.append('<div class="banner" role="alert">')
         parts.append("<strong>INCOMPLETE: this report is missing data.</strong>")
@@ -794,11 +888,12 @@ def render_self_review_html(result: SelfReviewResult, tz: tzinfo | None = None) 
         parts.append("</ul></div>")
 
     groups = group_by_repo(result.merged)
+    anchors = _anchors([repo for repo, _ in groups])
     if groups:
         parts.append('<h2>Repositories</h2><table class="index"><tbody>')
         for repo, prs in groups:
             parts.append(
-                f'<tr><td><a href="#{_anchor(repo)}">{esc(repo)}</a></td>'
+                f'<tr><td><a href="#{anchors[repo]}">{esc(repo)}</a></td>'
                 f'<td class="n">{len(prs):,}</td></tr>'
             )
         parts.append("</tbody></table>")
@@ -811,7 +906,7 @@ def render_self_review_html(result: SelfReviewResult, tz: tzinfo | None = None) 
     for repo, prs in groups:
         open_attr = " open" if len(prs) <= OPEN_REPO_LIMIT else ""
         noun = "merged PR" if len(prs) == 1 else "merged PRs"
-        parts.append(f'<details id="{_anchor(repo)}"{open_attr}>')
+        parts.append(f'<details id="{anchors[repo]}"{open_attr}>')
         parts.append(
             f'<summary>{esc(repo)} <span class="count">{len(prs):,} {noun}</span></summary>'
         )
@@ -854,14 +949,17 @@ def add_self_review_parser(sub: argparse._SubParsersAction) -> None:
         "self-review",
         help="List your own GitHub work for a year (needs only gh; no config file)",
         description=(
-            "Search GitHub for the pull requests you merged, the pull requests you reviewed "
-            "and the issues you opened, then write a Markdown and an HTML list to --out. "
+            "Search GitHub for the pull requests you opened that were merged, the pull "
+            "requests you reviewed and the issues you opened, then write a Markdown and an "
+            "HTML list to --out. "
             "Uses your GitHub CLI (gh) login and needs no config file. The report stays on "
             "your computer; nothing is uploaded."
         ),
     )
     p.add_argument("--year", type=int, default=None, help="Calendar year (default: this year)")
-    p.add_argument("--from", dest="from_date", default=None, help="Start date YYYY-MM-DD")
+    p.add_argument(
+        "--from", dest="from_date", default=None, help="Start date YYYY-MM-DD (2008 or later)"
+    )
     p.add_argument(
         "--to", dest="to_date", default=None, help="End date YYYY-MM-DD (default: today)"
     )
@@ -879,21 +977,33 @@ def _parse_date(value: str, flag: str) -> date:
 def resolve_range(
     year: int | None, from_date: str | None, to_date: str | None, today: date
 ) -> tuple[date, date, str, str]:
-    """Return (start, end, label for the title, slug for file names)."""
+    """Return (start, end, label for the title, slug for file names).
+
+    The search stops at today: later days can't hold merged PRs yet. The label and slug
+    keep the range as asked, so file names stay predictable.
+    """
     if year is not None and (from_date or to_date):
         raise ValueError("Use either --year or --from/--to, not both.")
     if year is None and to_date and not from_date:
         raise ValueError("--to needs --from.")
     if from_date:
         start = _parse_date(from_date, "--from")
-        end = _parse_date(to_date, "--to") if to_date else today
-        if end < start:
+        asked_end = _parse_date(to_date, "--to") if to_date else today
+        if asked_end < start:
             raise ValueError("--to is before --from.")
-        return start, end, f"{start} to {end}", f"{start}_to_{end}"
+        if start < EARLIEST_DATE:
+            raise ValueError(f"--from must be {EARLIEST_DATE} or later (GitHub opened in 2008).")
+        if start > today:
+            raise ValueError(f"--from {start} is after today ({today}).")
+        label, slug = f"{start} to {asked_end}", f"{start}_to_{asked_end}"
+        return start, min(asked_end, today), label, slug
     y = year if year is not None else today.year
-    if not 2008 <= y <= 9998:
+    if not EARLIEST_DATE.year <= y <= 9998:
         raise ValueError(f"--year {y} is out of range.")
-    return date(y, 1, 1), date(y, 12, 31), str(y), str(y)
+    start = date(y, 1, 1)
+    if start > today:
+        raise ValueError(f"--year {y} hasn't started yet (today is {today}).")
+    return start, min(date(y, 12, 31), today), str(y), str(y)
 
 
 def gh_login(runner: GhRunner | None = None) -> str:
@@ -906,6 +1016,26 @@ def gh_login(runner: GhRunner | None = None) -> str:
             "Run `gh auth login`, or pass --login."
         )
     return login
+
+
+def check_login(login: str, runner: GhRunner | None = None) -> None:
+    """Reject a --login that can't be a GitHub account before spending minutes on searches.
+
+    Uses the users API (not search). Only a clear 404 counts as "no such account"; any
+    other failure is left for the searches to report.
+    """
+    if not _LOGIN_RE.fullmatch(login):
+        raise ValueError(f"--login {login!r} isn't a valid GitHub login.")
+    resp = (runner or run_gh)(["api", "-i", f"users/{login}"])
+    if resp.status == 404:
+        raise ValueError(f"GitHub has no account named {login!r}. Check --login.")
+
+
+def _check_writable(out_dir: Path) -> None:
+    """Fail before searching, not after, when --out can't be written."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, prefix=".activity-rollup-check-"):
+        pass
 
 
 def _stderr(msg: str) -> None:
@@ -936,9 +1066,19 @@ def run_self_review(
         log(f"error: {exc}")
         return EXIT_SETUP
     try:
-        user = login or gh_login(runner)
-    except (GhMissingError, AuthError) as exc:
+        if login:
+            check_login(login, runner)
+            user = login
+        else:
+            user = gh_login(runner)
+    except (GhMissingError, AuthError, ValueError) as exc:
         log(f"error: {exc}")
+        return EXIT_SETUP
+    out_path = Path(out_dir)
+    try:
+        _check_writable(out_path)
+    except OSError as exc:
+        log(f"error: can't write to the output folder {out_path}: {exc}")
         return EXIT_SETUP
 
     log(
@@ -955,7 +1095,19 @@ def run_self_review(
         log(f"error: {exc}")
         return EXIT_SETUP
     # Write the report even when searches failed: the banner names what's missing.
-    paths = write_self_review(result, Path(out_dir), range_slug=slug, tz=tz)
+    write_failed = False
+    try:
+        paths = write_self_review(result, out_path, range_slug=slug, tz=tz)
+    except OSError as exc:
+        # Don't lose minutes of searching to a full disk or a folder that vanished.
+        write_failed = True
+        fallback = Path(tempfile.gettempdir())
+        log(f"error: couldn't write to {out_path} ({exc}); writing to {fallback} instead")
+        try:
+            paths = write_self_review(result, fallback, range_slug=slug, tz=tz)
+        except OSError as exc2:
+            log(f"error: couldn't write the report there either: {exc2}")
+            return EXIT_INCOMPLETE
     elapsed = (monotonic or _default_monotonic)() - started
     log(
         f"Found {len(result.merged):,} merged PRs across {result.repo_count:,} repositories "
@@ -963,13 +1115,16 @@ def run_self_review(
     )
     for p in paths:
         print(f"Wrote {p.resolve()}")
+    if result.interrupted:
+        log("INCOMPLETE: interrupted; the report lists what wasn't searched.")
+        return EXIT_INCOMPLETE
     if result.incomplete:
         log(
             f"INCOMPLETE: {len(result.missing)} search(es) failed; the report says what's "
             "missing. Run the same command again later."
         )
         return EXIT_INCOMPLETE
-    return EXIT_OK
+    return EXIT_INCOMPLETE if write_failed else EXIT_OK
 
 
 def cli_self_review(args: argparse.Namespace) -> int:
